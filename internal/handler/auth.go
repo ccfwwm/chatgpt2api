@@ -22,6 +22,7 @@ func NewAuthHandler(service *service.AuthService, version string) *AuthHandler {
 func (h *AuthHandler) RegisterLogin(router *gin.Engine) { router.POST("/auth/login", h.login) }
 
 func (h *AuthHandler) RegisterRoutes(router *gin.RouterGroup) {
+	h.registerAdminKeys(router)
 	router.GET("/auth/users", h.list)
 	router.POST("/auth/users", h.create)
 	router.POST("/auth/users/:keyID", h.update)
@@ -30,7 +31,7 @@ func (h *AuthHandler) RegisterRoutes(router *gin.RouterGroup) {
 
 func (h *AuthHandler) login(c *gin.Context) {
 	identity, err := h.service.Authenticate(c.Request.Context(), c.GetHeader("Authorization"), true)
-	if err != nil {
+	if err != nil || identity.Role == service.ImportRole {
 		writeError(c, http.StatusUnauthorized, service.ErrUnauthorized)
 		return
 	}

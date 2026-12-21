@@ -2620,6 +2620,55 @@ function uniquePlans(list) {
 
 Alpine.data("keys", () => ({
   items: [],
+  canManage: false,
+  managed: [],
+  issued: "",
+  issuing: false,
+  grant: { name: "", scope: "accounts:import", days: "90" },
+
+  async loadManaged() {
+    try {
+      const info = await api("/api/auth/check");
+      this.canManage = info.can_manage_keys === true;
+      if (this.canManage) this.managed = (await api("/api/auth/admin-keys")).items;
+    } catch (error) { toast(error.message); }
+  },
+
+  openGrant() {
+    this.issued = "";
+    this.grant = { name: "桌面导入 " + dayjs().format("MMDD-HHmmss"), scope: "accounts:import", days: "90" };
+    this.$refs.grantDialog.showModal();
+  },
+
+  async issue() {
+    if (this.issuing || this.issued) return;
+    this.issuing = true;
+    try {
+      const { name, scope, days } = this.grant;
+      const response = await api("/api/auth/admin-keys", { method: "POST", body: { name, scope, expires_in_days: Number(days) } });
+      this.grant.scope = response.item.scope;
+      this.issued = response.key;
+      this.managed.unshift(response.item);
+    } catch (error) { toast(error.message); }
+    finally { this.issuing = false; }
+  },
+
+  async copyConfig() {
+    try {
+      const config = { api_url: location.origin, api_token: this.issued };
+      await writeClipboard(JSON.stringify({ chatgpt2api: config }));
+      toast("已复制，请在桌面端「导入与账号」点击一键对接", "success");
+    } catch { toast("剪贴板不可用，请手动复制密钥"); }
+  },
+
+  async changeManaged(item, remove = false) {
+    if (remove && !await confirmDialog({ title: "撤销管理员密钥", text: "撤销后「" + item.name + "」将立即失效。", ok: "撤销" })) return;
+    try {
+      const options = remove ? { method: "DELETE" } : { method: "POST", body: { enabled: !item.enabled } };
+      await api("/api/auth/admin-keys/" + item.id, options);
+      await this.loadManaged();
+    } catch (error) { toast(error.message); }
+  },
   plans: [...DEFAULT_KEY_PLANS],
   loading: true,
   query: "",
@@ -2628,7 +2677,7 @@ Alpine.data("keys", () => ({
   form: { open: false, id: "", name: "", key: "", plan: ["free"], route: ["web"], error: "", saving: false },
 
   async init() {
-    await this.load();
+    await Promise.all([this.load(), this.loadManaged()]);
   },
 
   applyResponse(data) {

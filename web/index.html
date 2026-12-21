@@ -1116,6 +1116,58 @@
     <div class="page" x-data="keys">
       <div class="page-head">
         <h1 class="title-page">密钥</h1>
+        <button x-show="canManage" class="btn btn-sm btn-primary" @click="openGrant()"><ui-icon name="plus" class="icon-sm"></ui-icon>创建管理员密钥</button>
+      </div>
+      <section class="panel panel-flush" x-show="canManage">
+        <div class="table-wrap">
+          <table class="table table-sm">
+            <thead><tr><th>管理员密钥</th><th>权限</th><th>状态</th><th>到期时间</th><th>最近使用</th><th class="col-actions">操作</th></tr></thead>
+            <tbody>
+              <template x-for="item in managed" :key="item.id">
+                <tr>
+                  <td class="text-strong" x-text="item.name"></td>
+                  <td><span class="badge badge-sm badge-soft" x-text="item.scope === 'admin' ? '管理员' : '账号导入'"></span></td>
+                  <td x-text="item.expires_at && Date.parse(item.expires_at) <= Date.now() ? '已过期' : item.enabled ? '已启用' : '已停用'"></td>
+                  <td class="num text-muted nowrap" x-text="item.expires_at ? $time(item.expires_at) : '长期有效'"></td>
+                  <td class="num text-muted nowrap" x-text="item.last_used_at ? $time(item.last_used_at) : '未使用'"></td>
+                  <td class="col-actions">
+                    <button class="btn btn-sm btn-ghost" @click="changeManaged(item)" x-text="item.enabled ? '停用' : '启用'"></button>
+                    <button class="btn btn-sm btn-error btn-soft" @click="changeManaged(item, true)">撤销</button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty" x-show="!managed.length"><ui-icon name="key-round"></ui-icon>暂无管理员密钥，桌面端请选择账号导入权限</div>
+      </section>
+      <dialog class="modal" x-ref="grantDialog" @cancel="if (issuing) $event.preventDefault()" @close="issued = ''">
+        <form class="modal-box vstack" @submit.prevent="issue()">
+          <h3 class="modal-title" x-text="issued ? '密钥已创建' : '创建管理员密钥'"></h3>
+          <div class="vstack" x-show="!issued">
+            <label class="field"><span class="field-label">名称</span><input class="input input-sm" x-model="grant.name" maxlength="100" required :disabled="issuing"></label>
+            <div class="field"><span class="field-label">权限</span>
+              <ui-select class="block" aria-label="权限" x-model="grant.scope" :disabled="issuing"><option value="accounts:import">账号导入 · 仅查状态和导入</option><option value="admin">管理员 · 可登录后台</option></ui-select>
+            </div>
+            <div class="field"><span class="field-label">有效期</span>
+              <ui-select class="block" aria-label="有效期" x-model="grant.days" :disabled="issuing"><option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option><option value="365">365 天</option><option value="0">长期有效</option></ui-select>
+            </div>
+          </div>
+          <div class="vstack" x-show="issued">
+            <div class="alert alert-soft alert-warning">密钥仅显示一次，请妥善保存。</div>
+            <input class="input input-sm mono copyable" readonly :value="issued" aria-label="新密钥" @click="$event.target.select()">
+            <span class="text-muted" x-show="grant.scope === 'accounts:import'">复制配置后，打开桌面端「设置 → 导入与账号 → chatgpt2api」，点击「一键对接」。</span>
+          </div>
+          <div class="modal-action">
+            <button type="button" class="btn btn-sm" @click="$refs.grantDialog.close()" :disabled="issuing" x-text="issued ? '关闭' : '取消'"></button>
+            <button type="submit" class="btn btn-sm btn-primary" x-show="!issued" :disabled="issuing || !grant.name.trim()">创建</button>
+            <button type="button" class="btn btn-sm" x-show="issued" @click="$copy(issued)">复制密钥</button>
+            <button type="button" class="btn btn-sm btn-primary" x-show="issued && grant.scope === 'accounts:import'" @click="copyConfig()">复制桌面对接配置</button>
+          </div>
+        </form>
+      </dialog>
+      <div class="page-head">
+        <h2 class="title-page">用户密钥</h2>
         <div class="row">
           <label class="input input-sm search-input">
             <ui-icon name="search" class="icon-sm text-subtle"></ui-icon>

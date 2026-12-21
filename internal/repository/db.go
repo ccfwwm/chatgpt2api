@@ -3,6 +3,7 @@ package repository
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -43,7 +45,9 @@ func Open(databaseURL string) (*Repository, error) {
 	default:
 		return nil, fmt.Errorf("不支持的数据库地址: %s", databaseURL)
 	}
-	db, err := gorm.Open(dialector)
+	// Authentication and import queries can contain credentials. Never interpolate values in logs.
+	sqlLogger := logger.New(log.Default(), logger.Config{LogLevel: logger.Warn, SlowThreshold: 200 * time.Millisecond, ParameterizedQueries: true, IgnoreRecordNotFoundError: true})
+	db, err := gorm.Open(dialector, &gorm.Config{Logger: sqlLogger})
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +60,7 @@ func Open(databaseURL string) (*Repository, error) {
 		sqlDB.SetMaxOpenConns(50)
 		sqlDB.SetMaxIdleConns(10)
 	}
-	models := []any{&Account{}, &APIKey{}, &Conversation{}, &File{}, &Log{}, &Task{}, &TaskResult{}, &CPA{}, &Sub{}}
+	models := []any{&Account{}, &APIKey{}, &AdminKey{}, &Conversation{}, &File{}, &Log{}, &Task{}, &TaskResult{}, &CPA{}, &Sub{}}
 	if db.Dialector.Name() == "sqlite" {
 		err = migrateSQLite(db, models)
 	} else {

@@ -19,14 +19,29 @@ func Identity(auth *service.AuthService) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"detail": gin.H{"error": service.ErrUnauthorized.Error()}})
 			return
 		}
+		if identity.Role == service.ImportRole && !importRoute(c) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"detail": "此密钥仅可查询状态和导入账号"})
+			return
+		}
 		c.Set("identity", identity)
 		c.Next()
 	}
 }
 
+func importRoute(c *gin.Context) bool {
+	switch c.FullPath() {
+	case "/api/accounts":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPost
+	case "/api/auth/check":
+		return c.Request.Method == http.MethodGet
+	}
+	return false
+}
+
 func Admin(c *gin.Context) {
 	identity, exists := c.Get("identity")
-	if !exists || identity.(service.Identity).Role != "admin" {
+	who, ok := identity.(service.Identity)
+	if !exists || !ok || (who.Role != "admin" && !(who.Role == service.ImportRole && importRoute(c))) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"detail": gin.H{"error": "需要管理员权限才能执行这个操作"}})
 		return
 	}

@@ -33,6 +33,10 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 func (h *AccountHandler) list(c *gin.Context) {
+	if importOnly(c) {
+		h.importStatus(c)
+		return
+	}
 	page, pageSize := intQuery(c.Query("page"), 1), intQuery(c.Query("page_size"), 10)
 	items, total, types, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("query"), c.Query("type"), c.Query("status"))
 	if err != nil {
@@ -54,6 +58,10 @@ func (h *AccountHandler) summary(c *gin.Context) {
 }
 
 func (h *AccountHandler) add(c *gin.Context) {
+	if importOnly(c) {
+		h.importOne(c)
+		return
+	}
 	var body []AccountRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, errors.New("账号数据格式不正确"))

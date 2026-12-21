@@ -111,9 +111,9 @@ func SplitRoutes(raw string) []string {
 }
 
 type Identity struct {
-	ID    string
-	Name  string
-	Role  string
+	ID     string
+	Name   string
+	Role   string
 	Plans  []string
 	Routes []string
 }
@@ -164,6 +164,13 @@ func (s *AuthService) Authenticate(ctx context.Context, authorization string, to
 	}
 	if subtle.ConstantTimeCompare([]byte(key), []byte(s.adminKey)) == 1 {
 		return Identity{ID: "admin", Name: "管理员", Role: "admin", Routes: []string{"web"}}, nil
+	}
+	if isManagedKey(key) {
+		managed, err := s.repo.ActiveAdminKey(ctx, digestKey(key), touch)
+		if err == nil && (managed.Scope == "admin" || managed.Scope == ImportRole) {
+			return Identity{ID: managed.ID, Name: managed.Name, Role: managed.Scope, Routes: []string{"web"}}, nil
+		}
+		return Identity{}, ErrUnauthorized
 	}
 	item, err := s.apiKey(ctx, key)
 	if errors.Is(err, repository.ErrNotFound) {
@@ -220,7 +227,7 @@ func (s *AuthService) Create(ctx context.Context, name string, key string, plan 
 	if key == "" {
 		return repository.APIKey{}, errors.New("请输入新的专用密钥")
 	}
-	if key == s.adminKey {
+	if key == s.adminKey || isManagedKey(key) {
 		return repository.APIKey{}, errors.New("这个密钥和管理员密钥冲突了，请换一个新的密钥")
 	}
 	normalizedPlans, err := NormalizePlans(plan)
@@ -261,7 +268,7 @@ func (s *AuthService) Update(ctx context.Context, id string, name *string, enabl
 		}
 	}
 	if key != nil {
-		if *key == "" || *key == s.adminKey {
+		if *key == "" || *key == s.adminKey || isManagedKey(*key) {
 			return repository.APIKey{}, errors.New("请输入与管理员密钥不同的新密钥")
 		}
 		exists, err := s.repo.APIKeyExists(ctx, *key, id)
