@@ -59,3 +59,66 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy production
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Configure SSH
+        shell: bash
+        env:
+          PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          PROD_SSH_KNOWN_HOSTS: ${{ secrets.PROD_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$PROD_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$PROD_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"
+
+      - name: Deploy production container
+        shell: bash
+        env:
+          PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
+          PROD_SSH_PORT: ${{ secrets.PROD_SSH_PORT }}
+          PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:latest
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" \
+            -p "$PROD_SSH_PORT" \
+            "$PROD_SSH_USER@$PROD_SSH_HOST" \
+            "IMAGE='$IMAGE' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd /opt/chatgpt2api
+          mkdir -p backups
+          timestamp="$(date -u +%Y%m%d%H%M%S)"
+          cp -a compose.yaml "backups/compose.before-deploy-${timestamp}.yaml"
+          cat > .deploy.compose.yaml <<EOF
+          services:
+            chatgpt2api:
+              image: ${IMAGE}
+          EOF
+          trap 'rm -f .deploy.compose.yaml' EXIT
+          docker compose -f compose.yaml -f .deploy.compose.yaml pull chatgpt2api
+          docker compose -f compose.yaml -f .deploy.compose.yaml up -d --force-recreate chatgpt2api
+          for attempt in $(seq 1 30); do
+            status="$(docker inspect chatgpt2api --format '{{.State.Health.Status}}' 2>/dev/null || true)"
+            if [ "$status" = healthy ]; then
+              break
+            fi
+            if [ "$status" = unhealthy ]; then
+              docker logs --tail 100 chatgpt2api
+              exit 1
+            fi
+            sleep 2
+          done
+          status="$(docker inspect chatgpt2api --format '{{.State.Health.Status}}')"
+          test "$status" = healthy
+          test "$(docker inspect chatgpt2api --format '{{.Config.Image}}')" = "$IMAGE"
+          docker compose -f compose.yaml -f .deploy.compose.yaml ps
+          REMOTE
