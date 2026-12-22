@@ -26,6 +26,8 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.DELETE("/accounts", h.delete)
 	router.POST("/accounts/update", h.update)
 	router.POST("/accounts/quota/refresh", h.refreshQuota)
+	router.POST("/accounts/at/check", h.checkAccessToken)
+	router.POST("/accounts/at/check-all", h.checkAccessTokens)
 	router.POST("/accounts/cooldown/clear", h.clearCooldown)
 	router.POST("/accounts/memory/query", h.queryMemory)
 	router.POST("/accounts/memory/update", h.updateMemory)
@@ -151,6 +153,33 @@ func (h *AccountHandler) refreshQuota(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC())})
+}
+
+func (h *AccountHandler) checkAccessToken(c *gin.Context) {
+	var body AccountQuotaRequest
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.AccessToken) == "" {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要检测 AT 的账号"))
+		return
+	}
+	item, valid, err := h.service.CheckAccessToken(c.Request.Context(), body.AccessToken)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("账号不存在"))
+		return
+	}
+	if err != nil && !valid {
+		c.JSON(http.StatusOK, gin.H{"valid": false, "item": toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC()), "error": accountActionError(err).Error()})
+		return
+	}
+	if err != nil {
+		writeResult(c, nil, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"valid": valid, "item": toAccountResponse(item, h.service.DailyLimit(), time.Now().UTC())})
+}
+
+func (h *AccountHandler) checkAccessTokens(c *gin.Context) {
+	checked, invalid, failures, err := h.service.CheckAccessTokens(c.Request.Context())
+	writeResult(c, gin.H{"checked": checked, "invalid": invalid, "errors": failures}, err)
 }
 
 func (h *AccountHandler) clearCooldown(c *gin.Context) {

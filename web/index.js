@@ -1566,10 +1566,10 @@ Alpine.data("accounts", () => {
     browser: { open: false, kind: "cpa", source: null, rows: [], selected: [], query: "", page: 1, size: 50, starting: false },
 
     init() {
-      this.loadAccounts();
+      this.loadAccounts().then(() => this.checkATAll({ silent: true }));
       this.$watch("tab", (tab) => {
         this.closeActionMenu();
-        tab === "accounts" ? this.loadAccounts() : this.loadSources(tab);
+        tab === "accounts" ? this.loadAccounts().then(() => this.checkATAll({ silent: true })) : this.loadSources(tab);
       });
       this.$watch("query", () => this.reload());
       this.$watch("type", () => this.reload());
@@ -1857,6 +1857,48 @@ Alpine.data("accounts", () => {
       } finally {
         try {
           await this.loadAccounts({ silent: true });
+        } finally {
+          this.busy = "";
+        }
+      }
+    },
+
+    async checkATAll({ silent = false } = {}) {
+      if (!this.summary?.total) return;
+      this.busy = "at";
+      try {
+        const data = await api("/api/accounts/at/check-all", { method: "POST" });
+        if (!silent) {
+          if (data.errors?.length) {
+            toast(`已检测 ${data.checked || 0} 个账号，${data.invalid || 0} 个 AT 无效，${data.errors.length} 个检查失败`, "warning");
+          } else {
+            toast(`已检测 ${data.checked || 0} 个账号，${data.invalid || 0} 个 AT 无效`, data.invalid ? "warning" : "success");
+          }
+        }
+      } catch (error) {
+        if (!silent) toast(error.message);
+      } finally {
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
+        } finally {
+          this.busy = "";
+        }
+      }
+    },
+
+    async checkAT(account) {
+      if (!account) return;
+      this.busy = account.access_token;
+      try {
+        const data = await api("/api/accounts/at/check", { method: "POST", body: { access_token: account.access_token } });
+        this.syncAccountItem(account.access_token, data.item);
+        toast(data.valid ? "AT 有效" : "AT 无效，账号已标记为异常", data.valid ? "success" : "warning");
+      } catch (error) {
+        if (isAccountNotFoundError(error)) this.closeModalsForAccount(account);
+        toast(error.message);
+      } finally {
+        try {
+          await this.loadAccounts({ silent: true, keepSelection: true });
         } finally {
           this.busy = "";
         }

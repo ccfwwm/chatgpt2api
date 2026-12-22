@@ -21,6 +21,8 @@ import (
 
 const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
+const refreshTokenProbeTimeout = 10 * time.Second
+
 type AccountService struct {
 	repo           *repository.Repository
 	proxy          *ProxyService
@@ -158,22 +160,35 @@ func (s *AccountService) TextTokenForModel(ctx context.Context, excluded map[str
 			return "", fmt.Errorf("模型 %s 没有可用的账号类型", model)
 		}
 	}
-	excludedEmails := make([]string, 0, len(excluded))
+	// 选号前验证 AT。AT 失效立即标记异常并从本次选择中排除，避免请求进入上游后才收到 401。
+	excludedEmails := make(map[string]bool, len(excluded))
 	for token := range excluded {
-		excludedEmails = append(excludedEmails, tokenEmail(token))
+		excludedEmails[tokenEmail(token)] = true
 	}
-	item, err := s.repo.NextTextAccount(ctx, types, excludedEmails)
-	if errors.Is(err, repository.ErrNotFound) {
-		return "", fmt.Errorf("model %q is not available to any active account", model)
+	for {
+		values := make([]string, 0, len(excludedEmails))
+		for email := range excludedEmails {
+			if email != "" {
+				values = append(values, email)
+			}
+		}
+		item, err := s.repo.NextTextAccount(ctx, types, values)
+		if errors.Is(err, repository.ErrNotFound) {
+			return "", fmt.Errorf("model %q is not available to any active account", model)
+		}
+		if err != nil {
+			return "", err
+		}
+		if item.Email == nil || strings.TrimSpace(*item.Email) == "" {
+			return item.AccessToken, nil
+		}
+		if err := s.probeAccessToken(ctx, item, item.AccessToken); err == nil || !invalidTokenError(err) {
+			// AT 有效，或探测链路临时失败，继续使用当前 AT。
+			return item.AccessToken, nil
+		}
+		s.markAccessTokenInvalid(ctx, item.ID, item.AccessToken, err)
+		excludedEmails[*item.Email] = true
 	}
-	if err != nil {
-		return "", err
-	}
-	token, _, _ := s.refreshTokenForEmail(ctx, *item.Email, "", false, 24*time.Hour)
-	if token != "" {
-		return token, nil
-	}
-	return item.AccessToken, nil
 }
 
 func (s *AccountService) RefreshToken(ctx context.Context, token string, force bool) (string, error) {
@@ -269,12 +284,13 @@ func (s *AccountService) EarliestImageRecovery(ctx context.Context, routes []str
 }
 
 // AcquireImageLease 按动态冷却、上传限流与单并发探活规则原子抢占一个生图账号租约；
-// 正常路径零网络 preflight，仅在本地 JWT exp <= 5 分钟临期时按需串行续期。
+// 获取租约后先验证 AT，确定失效的账号会释放租约并切换到下一个账号。
 func (s *AccountService) AcquireImageLease(ctx context.Context, routes []string, plans []string, needUpload bool, excludedIDs []int64) (repository.ImageLease, error) {
 	const maxWaitTicks = 15
 	concurrency := max(1, s.proxy.config.Image.AccountConcurrency)
 	dailyLimit := s.DailyLimit()
 
+	localExcludedIDs := append([]int64(nil), excludedIDs...)
 	for waits := 0; ; {
 		now := time.Now().UTC()
 		filter := repository.ImageSelectFilter{
@@ -284,19 +300,22 @@ func (s *AccountService) AcquireImageLease(ctx context.Context, routes []string,
 			DailyLimit:  dailyLimit,
 			NowUnix:     now.Unix(),
 			Today:       repository.ShanghaiDay(now),
-			ExcludedIDs: excludedIDs,
+			ExcludedIDs: localExcludedIDs,
 		}
 		lease, acquired, err := s.repo.AcquireImageAccount(ctx, filter, concurrency)
 		if err != nil {
 			return repository.ImageLease{}, err
 		}
 		if acquired {
-			if tokenExpiresWithin(lease.AccessToken, 5*time.Minute) {
-				if next, _, refreshErr := s.refreshTokenForEmail(ctx, lease.Email, "", false, 5*time.Minute); refreshErr == nil && next != "" && next != lease.AccessToken {
-					lease.AccessToken = next
-					if updated, err := s.repo.AccountByID(ctx, lease.AccountID); err == nil {
-						lease.AccountIDHeader = updated.AccountID
-						lease.Type = updated.Type
+			if lease.Email != "" {
+				item, accountErr := s.repo.AccountByID(ctx, lease.AccountID)
+				if accountErr == nil {
+					accessErr := s.probeAccessToken(ctx, item, lease.AccessToken)
+					if invalidTokenError(accessErr) {
+						s.markAccessTokenInvalid(ctx, lease.AccountID, lease.AccessToken, accessErr)
+						s.FinishImageLease(ctx, lease, repository.ImageOutcome{Kind: repository.ImageOutcomeReleaseOnly})
+						localExcludedIDs = append(localExcludedIDs, lease.AccountID)
+						continue
 					}
 				}
 			}
@@ -360,6 +379,76 @@ func (s *AccountService) AcquireImageLease(ctx context.Context, routes []string,
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// CheckAccessToken 主动检查一个账号的 access_token。AT 失效后立即标记账号异常。
+func (s *AccountService) CheckAccessToken(ctx context.Context, token string) (repository.Account, bool, error) {
+	email := tokenEmail(token)
+	if email == "" {
+		return repository.Account{}, false, repository.ErrNotFound
+	}
+	item, err := s.repo.AccountByEmail(ctx, email)
+	if err != nil {
+		return repository.Account{}, false, err
+	}
+	accessErr := s.probeAccessToken(ctx, item, item.AccessToken)
+	if accessErr == nil || !invalidTokenError(accessErr) {
+		return item, accessErr == nil, accessErr
+	}
+	s.markAccessTokenInvalid(ctx, item.ID, item.AccessToken, accessErr)
+	item, _ = s.repo.AccountByID(ctx, item.ID)
+	return item, false, accessErr
+}
+
+// CheckAccessTokens 批量检查账号池中的 AT，网络抖动只作为单项错误返回，不改变账号状态。
+func (s *AccountService) CheckAccessTokens(ctx context.Context) (int, int, []map[string]string, error) {
+	items, err := s.repo.Accounts(ctx)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	checked, invalid := 0, 0
+	errorsOut := []map[string]string{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
+	for _, item := range items {
+		if item.Email == nil || item.Status == "禁用" || item.Status == "异常" {
+			continue
+		}
+		item := item
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			checkedItem, valid, checkErr := s.CheckAccessToken(ctx, item.AccessToken)
+			mu.Lock()
+			defer mu.Unlock()
+			checked++
+			if !valid && checkedItem.Status == "异常" {
+				invalid++
+			}
+			if checkErr != nil {
+				errorsOut = append(errorsOut, map[string]string{"token": tokenID(item.AccessToken), "error": checkErr.Error()})
+			}
+		}()
+	}
+	wg.Wait()
+	return checked, invalid, errorsOut, nil
+}
+
+func (s *AccountService) probeRefreshToken(ctx context.Context, email string, currentToken string) (string, bool, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, refreshTokenProbeTimeout)
+	defer cancel()
+	return s.refreshTokenForEmail(probeCtx, email, currentToken, true, 0)
+}
+
+func (s *AccountService) probeAccessToken(ctx context.Context, item repository.Account, token string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, refreshTokenProbeTimeout)
+	defer cancel()
+	client := s.newBackendAPI(item, token)
+	_, _, err := client.AccountPlan(probeCtx)
+	return err
 }
 
 func (s *AccountService) FinishImageLease(ctx context.Context, lease repository.ImageLease, outcome repository.ImageOutcome) {
@@ -742,18 +831,36 @@ func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
 	s.MarkInvalidIfTokenMatches(ctx, item.ID, token, "")
 }
 
-// MarkInvalidIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时才执行删除/标异常，
-// 防止并发旧 401 响应破坏刚刚刷新或重新导入的新凭据。
+// MarkInvalidIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时才处理，
+// 防止并发旧 401 响应破坏刚刚刷新或重新导入的新凭据。没有 RT 的 AT 账号只标记异常，
+// 保留账号记录，避免导入的 AT 因一次 401 被后台直接删除。
 func (s *AccountService) MarkInvalidIfTokenMatches(ctx context.Context, id int64, failedToken string, reason string) {
 	current, err := s.repo.AccountByID(ctx, id)
 	if err != nil || current.AccessToken != failedToken {
 		return
 	}
-	if s.proxy.config.Account.AutoRemoveInvalid {
+	if s.proxy.config.Account.AutoRemoveInvalid && strings.TrimSpace(current.RefreshToken) != "" {
 		if current.Email != nil && *current.Email != "" {
 			_, _ = s.repo.DeleteAccounts(ctx, []string{*current.Email})
 		}
 		return
+	}
+	_, _ = s.repo.MarkAccountAbnormalIfTokenMatches(ctx, id, failedToken, reason)
+}
+
+// markRefreshTokenInvalid 保留账号记录并标记为异常，便于号池界面展示和后续重新导入恢复。
+func (s *AccountService) markRefreshTokenInvalid(ctx context.Context, id int64, failedToken string, err error) {
+	reason := "refresh_token 已失效"
+	if err != nil && strings.TrimSpace(err.Error()) != "" {
+		reason = err.Error()
+	}
+	_, _ = s.repo.MarkAccountAbnormalIfTokenMatches(ctx, id, failedToken, reason)
+}
+
+func (s *AccountService) markAccessTokenInvalid(ctx context.Context, id int64, failedToken string, err error) {
+	reason := "access_token 已失效"
+	if err != nil && strings.TrimSpace(err.Error()) != "" {
+		reason = err.Error()
 	}
 	_, _ = s.repo.MarkAccountAbnormalIfTokenMatches(ctx, id, failedToken, reason)
 }
